@@ -6,12 +6,19 @@
 #include <Preferences.h>
 #include <nvs_flash.h>
 #include <esp_err.h>
+#include <esp_wifi.h>
 #include <algorithm>
 
 // NOTE: We avoid global object constructors that could crash on ESP32-S3
 // These are allocated dynamically in begin() instead
 Preferences* prefsPtr = nullptr;
 WiFiUDP* udpPtr = nullptr;
+
+// Defensive lazy-init: callable from any path that touches prefsPtr, including
+// pre-begin() entry points like setDeviceUUID() that sketches commonly call first.
+static inline void ensurePrefsPtr() {
+    if (!prefsPtr) prefsPtr = new Preferences();
+}
 
 // Static members
 // NOTE: On ESP32-S3, global IPAddress constructors can crash before Arduino runtime initializes.
@@ -39,6 +46,7 @@ static IPAddress& getCoapMulticastIP() {
 const IPAddress DeviceHub::BROADCAST_IP(0, 0, 0, 0);  // Placeholder - use getBroadcastIP()
 const IPAddress DeviceHub::COAP_MULTICAST_IP(0, 0, 0, 0);  // Placeholder - use getCoapMulticastIP()
 const char* DeviceHub::API_VERSION = DEVICEHUB_VERSION_2;
+const char* DeviceHub::EMERGENCY_EVENT_ID = "emergency";
 
 // Forward declaration for the helper function
 String getPathFromPacket(CoapPacket& packet);
@@ -56,6 +64,7 @@ DeviceHub::DeviceHub(const char* deviceName)
       connectionCheckIntervalMs(DEFAULT_CONNECTION_CHECK_INTERVAL_MS),
       minSignalStrength(DEFAULT_MIN_SIGNAL_STRENGTH), currentSignalStrength(-100),
       apModeForced(false), totalReconnectionAttempts(0), successfulReconnections(0), openAPMode(DEFAULT_AP_OPEN_NETWORK),
+      lastWiFiOkMs(0), noWiFiRebootTimeoutMs(DEFAULT_NO_WIFI_REBOOT_TIMEOUT_MS),
       currentEnvironment(WiFiEnvironment::Unknown), useMultiWiFi(true),
       productionCheckIntervalMs(60000), lastProductionCheck(0),
       forceSingleCore(false), isDualCore(false), detectedCores(1),
@@ -94,6 +103,15 @@ void DeviceHub::setAPPassword(const char* password) {
 void DeviceHub::setOpenAP(bool open) {
     openAPMode = open;
     log("Open AP mode %s", open ? "enabled" : "disabled");
+}
+
+void DeviceHub::setNoWiFiRebootTimeout(unsigned long ms) {
+    noWiFiRebootTimeoutMs = ms;
+    if (ms == 0) {
+        log("No-WiFi reboot failsafe disabled");
+    } else {
+        log("No-WiFi reboot failsafe set to %lu ms", ms);
+    }
 }
 
 void DeviceHub::setWiFiTimeout(int timeoutMs) {
@@ -192,6 +210,9 @@ void DeviceHub::begin(Print& serial) {
     // Auto-configure networks from build defines
     autoConfigureNetworks();
 
+    // Failsafe reference point: "we had WiFi (or didn't need it yet) at boot"
+    lastWiFiOkMs = millis();
+
     // NOTE: Do NOT call esp_netif_init() or esp_event_loop_create_default() here!
     // The Arduino ESP32 WiFi library handles TCP/IP and event loop initialization internally.
     // Calling them manually can cause conflicts or double-initialization crashes on ESP32-S3.
@@ -251,7 +272,8 @@ void DeviceHub::begin(Print& serial) {
     setupCoAPResources();
     ensureDeviceUUID();
 
-    // Register built-in firmware OTA action
+#if defined(DEVICEHUB_ENABLE_HTTP_OTA)
+    // Register built-in firmware OTA action (opt-in via DEVICEHUB_ENABLE_HTTP_OTA)
     registerAction("updateFirmware", "Update Firmware", [this](const JsonObject& payload) {
         String url = payload["url"] | "";
         if (url.length() == 0) return String("No URL provided");
@@ -260,6 +282,7 @@ void DeviceHub::begin(Print& serial) {
         log("OTA update queued from URL: %s", url.c_str());
         return String("Update queued, downloading...");
     });
+#endif
 
     // OTA initialization moved to loop() for dual-core compatibility
     // In dual-core mode, WiFi connects asynchronously so we check later
@@ -345,12 +368,14 @@ void DeviceHub::log(const char* format, ...) {
 }
 
 void DeviceHub::loop() {
+#if defined(DEVICEHUB_ENABLE_HTTP_OTA)
     // Check for pending OTA update (deferred so CoAP ACK goes out first)
     if (otaUpdatePending) {
         otaUpdatePending = false;
         performOTAUpdate(pendingOTAUrl.c_str());
         // performOTAUpdate calls ESP.restart() on success, so we only reach here on failure
     }
+#endif
 
     if (isDualCore) {
         // Dual-core mode: lightweight main loop
@@ -755,10 +780,8 @@ String DeviceHub::getWellKnownCore() {
     // Legacy v2/actions for compatibility
     links += ",</v2/actions>;rt=\"action\";ct=50";
 
-    // Event resource (if events are registered)
-    if (!events.empty()) {
-        links += ",</event>;rt=\"event\";obs";
-    }
+    // Event resource (always present: the reserved emergency event can fire on any device)
+    links += ",</event>;rt=\"event\";obs";
 
     return links;
 }
@@ -883,12 +906,14 @@ void DeviceHub::registerAction(const String& actionId, const String& actionName,
 }
 
 void DeviceHub::savePersistentData(const char* key, const String& value) {
+    ensurePrefsPtr();
     prefsPtr->begin("device-hub", false);
     prefsPtr->putString(key, value);
     prefsPtr->end();
 }
 
 String DeviceHub::loadPersistentData(const char* key, const String& defaultValue) {
+    ensurePrefsPtr();
     prefsPtr->begin("device-hub", false);
     String value = prefsPtr->getString(key, defaultValue);
     prefsPtr->end();
@@ -896,6 +921,10 @@ String DeviceHub::loadPersistentData(const char* key, const String& defaultValue
 }
 
 void DeviceHub::registerEvent(const String& eventId, const String& eventName, const JsonObject& schema) {
+    if (eventId == EMERGENCY_EVENT_ID) {
+        log("Warning: '%s' is a reserved event type always available on every device; ignoring registerEvent() call.", EMERGENCY_EVENT_ID);
+        return;
+    }
     Event event;
     event.id = eventId;
     event.name = eventName;
@@ -926,8 +955,9 @@ void DeviceHub::setDeviceUUID(const String& uuid) {
         uuid[23] == '-') {
         
         deviceUUID = uuid;
-        
+
         // Optionally store the manually set UUID
+        ensurePrefsPtr();
         prefsPtr->begin("devicehub", false);
         prefsPtr->putString("device_uuid", deviceUUID);
         prefsPtr->end();
@@ -943,6 +973,7 @@ void DeviceHub::ensureDeviceUUID() {
     }
     
     // If not, try to load from persistent storage
+    ensurePrefsPtr();
     prefsPtr->begin("devicehub", false);
     deviceUUID = prefsPtr->getString("device_uuid", "");
     prefsPtr->end();
@@ -984,8 +1015,9 @@ void DeviceHub::generateAndStoreUUID() {
     );
     
     deviceUUID = String(uuidStr);
-    
+
     // Store in persistent storage
+    ensurePrefsPtr();
     prefsPtr->begin("devicehub", false);
     prefsPtr->putString("device_uuid", deviceUUID);
     prefsPtr->end();
@@ -1076,8 +1108,8 @@ void DeviceHub::handleEmergencyEnd() {
 void DeviceHub::emitEvent(const String& eventId, const JsonObject& payload) {
     log("Attempting to emit event: %s", eventId.c_str());
 
-    // --- Check if the event is registered --- 
-    if (events.find(eventId) == events.end()) {
+    // --- Check if the event is registered (the reserved emergency event never needs registration) ---
+    if (eventId != EMERGENCY_EVENT_ID && events.find(eventId) == events.end()) {
         log("Error: Cannot emit unregistered event '%s'. Register it first using registerEvent().", eventId.c_str());
         return; // Do not proceed if event is not registered
     }
@@ -1391,8 +1423,41 @@ void DeviceHub::checkAndReconnect() {
             // Check if we should switch to production network
             checkForProductionNetwork();
         }
+    } else if (currentWiFiMode == WiFiMode::Offline) {
+        // Offline is reached when the initial connection fails with AP fallback
+        // disabled. Without this branch the device NEVER tried WiFi again and
+        // stayed offline until a power cycle (e.g. after a power blip where the
+        // device boots faster than the router).
+        static unsigned long lastOfflineRetry = 0;
+        if (!configuredNetworks.empty() &&
+            millis() - lastOfflineRetry > DEFAULT_OFFLINE_RETRY_INTERVAL_MS) {
+            lastOfflineRetry = millis();
+            log("Offline mode: retrying WiFi connection...");
+            totalReconnectionAttempts++;
+            if (attemptWiFiConnection()) {
+                successfulReconnections++;
+                log("Reconnected from Offline mode, switching to Station");
+                setupStationMode();
+                setupMDNS();
+            }
+        }
     }
-    
+
+    // Hard-reset failsafe: if this device is supposed to be on WiFi but hasn't
+    // had a connection for noWiFiRebootTimeoutMs, reboot. A fresh boot re-inits
+    // the radio and recovers wedges that in-place reconnects don't.
+    bool wifiExpected = !apModeForced && !configuredNetworks.empty() &&
+                        currentWiFiMode != WiFiMode::AccessPoint;
+    bool wifiUp = (currentWiFiMode == WiFiMode::Station) && (WiFi.status() == WL_CONNECTED);
+    if (!wifiExpected || wifiUp) {
+        lastWiFiOkMs = millis();
+    } else if (noWiFiRebootTimeoutMs > 0 && lastWiFiOkMs > 0 &&
+               millis() - lastWiFiOkMs > noWiFiRebootTimeoutMs) {
+        log("FAILSAFE: no WiFi for %lu ms - hard-resetting device", millis() - lastWiFiOkMs);
+        delay(200);
+        ESP.restart();
+    }
+
     // Log connection statistics
     if (totalReconnectionAttempts > 0) {
         float successRate = (float)successfulReconnections / totalReconnectionAttempts * 100.0;
@@ -1508,7 +1573,7 @@ String DeviceHub::getSignalQualityDescription(int rssi) const {
 
 // Dual-core detection and setup
 bool DeviceHub::detectAndSetupDualCore() {
-#if defined(ESP32)
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C6)
     // Detect core count
     detectedCores = ESP.getChipCores();
     log("Detected %d CPU cores", detectedCores);
@@ -1545,7 +1610,7 @@ bool DeviceHub::detectAndSetupDualCore() {
 }
 
 bool DeviceHub::initializeFreeRTOSObjects() {
-#if defined(ESP32)
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C6)
     // Create command queue
     commandQueue = xQueueCreate(DEVICEHUB_QUEUE_SIZE, sizeof(NetworkCommand));
     if (!commandQueue) {
@@ -1575,7 +1640,7 @@ bool DeviceHub::initializeFreeRTOSObjects() {
 }
 
 void DeviceHub::cleanupFreeRTOSObjects() {
-#if defined(ESP32)
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C6)
     if (commandQueue) {
         vQueueDelete(commandQueue);
         commandQueue = nullptr;
@@ -1596,7 +1661,7 @@ void DeviceHub::cleanupFreeRTOSObjects() {
 }
 
 void DeviceHub::startNetworkTask() {
-#if defined(ESP32)
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C6)
     if (!isDualCore || networkTaskRunning) {
         return;
     }
@@ -1626,7 +1691,7 @@ void DeviceHub::startNetworkTask() {
 }
 
 void DeviceHub::stopNetworkTask() {
-#if defined(ESP32)
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C6)
     if (!networkTaskRunning || !networkTaskHandle) {
         return;
     }
@@ -1657,14 +1722,14 @@ void DeviceHub::stopNetworkTask() {
 }
 
 void DeviceHub::networkTaskFunction(void* parameter) {
-#if defined(ESP32)
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C6)
     DeviceHub* deviceHub = static_cast<DeviceHub*>(parameter);
     deviceHub->handleNetworkOperations();
 #endif
 }
 
 void DeviceHub::handleNetworkOperations() {
-#if defined(ESP32)
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C6)
     // REMOVE THE ENTIRE LOW-LEVEL ESP-IDF WIFI INITIALIZATION BLOCK
     // The global initialization is now done in DeviceHub::begin()
     // The Arduino WiFi API calls below (attemptWiFiConnection, setupAccessPoint)
@@ -1805,7 +1870,7 @@ bool DeviceHub::isNetworkTaskRunning() const {
 // Dual-core helper methods
 
 bool DeviceHub::sendNetworkCommand(NetworkCommand::Type type, const String& data, const JsonDocument& payload) {
-#if defined(ESP32)
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C6)
     if (!isDualCore || !commandQueue) {
         return false;
     }
@@ -1838,7 +1903,7 @@ void DeviceHub::updateStatusFromNetworkTask(const NetworkStatus& status) {
 }
 
 void DeviceHub::checkNetworkTaskHealth() {
-#if defined(ESP32)
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C6)
     if (!isDualCore || !networkTaskRunning) {
         return;
     }
@@ -1936,7 +2001,7 @@ void DeviceHub::sendEmergency(const String& message) {
     doc["type"] = "device_event";
     doc["version"] = DEVICEHUB_VERSION_2;
     doc["uuid"] = deviceUUID;
-    doc["event"] = "emergency";
+    doc["event"] = EMERGENCY_EVENT_ID;
     doc["data"]["message"] = message;
 
     String payload;
@@ -2084,6 +2149,21 @@ bool DeviceHub::tryConnectToNetwork(const WiFiNetwork& network, unsigned long ti
     WiFi.mode(WIFI_STA);
     delay(100);
 
+    // Mesh networks broadcast one SSID from multiple APs (BSSIDs). The default
+    // fast-scan connects to the FIRST AP that answers — which can be a weak,
+    // distant node the device then clings to forever (ESP32s never roam).
+    // Scan all channels and pick the strongest AP instead; this also applies
+    // to the stack's automatic reconnects after a drop.
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+
+#if defined(CONFIG_IDF_TARGET_ESP32C6)
+    // The C6 negotiates 802.11ax (WiFi 6) with capable mesh nodes, and on the
+    // Offering Plate that left it transmitting fine but losing ~85% of inbound
+    // unicast. Stay on b/g/n; props gain nothing from 11ax.
+    esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
+#endif
+
     WiFi.begin(network.ssid.c_str(), network.password.c_str());
 
     unsigned long startTime = millis();
@@ -2099,7 +2179,22 @@ bool DeviceHub::tryConnectToNetwork(const WiFiNetwork& network, unsigned long ti
             debugSerial->println();
         }
         log("Connected to %s!", network.ssid.c_str());
-        log("IP: %s, RSSI: %d dBm", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+        log("IP: %s, RSSI: %d dBm, AP: %s (ch %d)",
+            WiFi.localIP().toString().c_str(), WiFi.RSSI(),
+            WiFi.BSSIDstr().c_str(), WiFi.channel());
+
+        // Modem power-save is the #1 cause of flaky ESP32 WiFi: the radio naps
+        // between DTIM beacons, dropping multicast (CoAP!) and spiking latency.
+        // Trade a little power for a radio that is always listening.
+        // The C6 stays on the default power-save mode until it has been
+        // verified with sleep disabled.
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C6)
+        WiFi.setSleep(false);
+#elif defined(ESP8266)
+        WiFi.setSleepMode(WIFI_NONE_SLEEP);
+#endif
+        // Let the stack also auto-reconnect between our periodic checks
+        WiFi.setAutoReconnect(true);
 
         // Update state
         connectedSSID = network.ssid;
@@ -2288,7 +2383,7 @@ void DeviceHub::checkForProductionNetwork() {
 // =============================================
 
 bool DeviceHub::startBLEBeacon() {
-#if defined(ESP32)
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C6) && defined(DEVICEHUB_ENABLE_BLE)
     if (!bleBeaconConfigured) {
         log("BLE beacon not configured. Call setBLEBeacon() before begin().");
         return false;
@@ -2319,7 +2414,7 @@ bool DeviceHub::startBLEBeacon() {
 }
 
 void DeviceHub::stopBLEBeacon() {
-#if defined(ESP32)
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C6) && defined(DEVICEHUB_ENABLE_BLE)
     if (!bleBeaconActive) {
         return;
     }
@@ -2339,7 +2434,7 @@ bool DeviceHub::isBLEBeaconActive() const {
 }
 
 void DeviceHub::configureBLEAdvertising() {
-#if defined(ESP32)
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C6) && defined(DEVICEHUB_ENABLE_BLE)
     BLEBeacon beacon;
     beacon.setManufacturerId(0x004C);  // Apple's company ID (required for iBeacon)
     beacon.setProximityUUID(BLEUUID::fromString(deviceUUID.c_str()));
@@ -2350,17 +2445,19 @@ void DeviceHub::configureBLEAdvertising() {
     BLEAdvertisementData advData;
     advData.setFlags(0x06);  // BR_EDR_NOT_SUPPORTED | LE_GENERAL_DISC
 
-    std::string strServiceData = "";
+    // Build service data as std::string to match BLE API
+    std::string beaconData = beacon.getData();
+    std::string strServiceData;
     strServiceData += (char)26;    // Length of remaining data
     strServiceData += (char)0xFF;  // Type: Manufacturer Specific Data
-    strServiceData += beacon.getData();
+    strServiceData += beaconData;
     advData.addData(strServiceData);
 
     BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
     pAdvertising->setAdvertisementData(advData);
     BLEAdvertisementData emptyScanResponse;
     pAdvertising->setScanResponseData(emptyScanResponse);
-    pAdvertising->setAdvertisementType(ADV_TYPE_NONCONN_IND);
+    pAdvertising->setAdvertisementType((esp_ble_adv_type_t)0x03);  // ADV_TYPE_NONCONN_IND
     pAdvertising->start();
 
     log("BLE advertising started: UUID=%s, Major=%d, Minor=%d",
@@ -2373,7 +2470,7 @@ void DeviceHub::configureBLEAdvertising() {
 // =============================================
 
 bool DeviceHub::performOTAUpdate(const char* url) {
-#if defined(ESP32)
+#if defined(ESP32) && !defined(CONFIG_IDF_TARGET_ESP32C6) && defined(DEVICEHUB_ENABLE_HTTP_OTA)
     log("OTA: Starting HTTP update from %s", url);
 
     HTTPClient http;

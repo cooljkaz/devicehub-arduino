@@ -38,6 +38,8 @@ static const uint16_t EMERGENCY_PORT = 8890;
 #define DEFAULT_CONNECTION_CHECK_INTERVAL_MS 30000
 #define DEFAULT_SIGNAL_STRENGTH_CHECK_INTERVAL_MS 60000
 #define DEFAULT_MIN_SIGNAL_STRENGTH -80  // dBm - below this will trigger reconnection attempt
+#define DEFAULT_OFFLINE_RETRY_INTERVAL_MS 60000   // How often Offline mode retries WiFi
+#define DEFAULT_NO_WIFI_REBOOT_TIMEOUT_MS 600000  // Hard-reset after this long without WiFi (0 = never)
 #define DEFAULT_AP_OPEN_NETWORK false    // Default to password-protected AP
 #define AP_IP_ADDRESS "192.168.4.1"
 #define AP_GATEWAY "192.168.4.1"
@@ -51,15 +53,18 @@ static const uint16_t EMERGENCY_PORT = 8890;
 #include "freertos/semphr.h"
 #endif
 
-// Include BLE headers for iBeacon support (ESP32 only)
-#if defined(ESP32)
+// Include BLE headers for iBeacon support (opt-in to keep default firmware small).
+// Define DEVICEHUB_ENABLE_BLE in build flags to use setBLEBeacon/startBLEBeacon.
+#if defined(ESP32) && defined(DEVICEHUB_ENABLE_BLE)
 #include <BLEDevice.h>
 #include <BLEUtils.h>
 #include <BLEBeacon.h>
 #endif
 
-// Include HTTP OTA headers (ESP32 only)
-#if defined(ESP32)
+// Include HTTP OTA headers (opt-in). Define DEVICEHUB_ENABLE_HTTP_OTA to use the
+// built-in updateFirmware action / performOTAUpdate(). ArduinoOTA (espota) is
+// always available via OtaHelper for development uploads.
+#if defined(ESP32) && defined(DEVICEHUB_ENABLE_HTTP_OTA)
 #include <HTTPClient.h>
 #include <Update.h>
 #endif
@@ -214,6 +219,10 @@ public:
     
     // Version management
     static const char* API_VERSION;
+
+    // Reserved event id used by sendEmergency(); always available on every device,
+    // included in the device descriptor automatically — never needs registerEvent()
+    static const char* EMERGENCY_EVENT_ID;
     String getSupportedVersions();
     bool isVersionSupported(const String& version);
     String getDeviceInfo(const String& version);  // Version-specific device info
@@ -264,6 +273,7 @@ public:
     unsigned long getLastConnectionCheck() const;  // Get timestamp of last connection check
     bool isSignalWeak() const;                // Check if signal is below minimum threshold
     void setConnectionCheckInterval(int intervalMs);  // Configure check interval
+    void setNoWiFiRebootTimeout(unsigned long ms);    // Hard-reset after this long without WiFi (0 disables)
     void setMinSignalStrength(int minStrength);       // Configure minimum signal strength
 
     // Dual-core status methods
@@ -325,6 +335,8 @@ private:
     String mdnsHostname;
     unsigned long lastConnectionCheck;
     unsigned long lastSignalCheck;
+    unsigned long lastWiFiOkMs;          // Last time WiFi was connected (or not expected)
+    unsigned long noWiFiRebootTimeoutMs; // Hard-reset failsafe window (0 = disabled)
     int connectionCheckIntervalMs;
     int minSignalStrength;
     int currentSignalStrength;
