@@ -7,6 +7,7 @@
 #include <nvs_flash.h>
 #include <esp_err.h>
 #include <esp_wifi.h>
+#include <esp_ota_ops.h>
 #include <algorithm>
 
 // NOTE: We avoid global object constructors that could crash on ESP32-S3
@@ -18,6 +19,32 @@ WiFiUDP* udpPtr = nullptr;
 // pre-begin() entry points like setDeviceUUID() that sketches commonly call first.
 static inline void ensurePrefsPtr() {
     if (!prefsPtr) prefsPtr = new Preferences();
+}
+
+#if defined(DEVICEHUB_ENABLE_HTTP_OTA)
+// Arduino marks a wirelessly installed image as good the moment it boots. Hold
+// that off: DeviceHub confirms it once the hub has been reached (see
+// checkOtaRollback), otherwise the bootloader returns to the previous firmware.
+extern "C" bool verifyRollbackLater() { return true; }
+#endif
+
+// How long new firmware has to reach the hub before it is rolled back
+static const unsigned long OTA_VERIFY_TIMEOUT_MS = 600000;
+static const uint8_t EVENT_MAX_SENDS = 7;
+static const size_t MAX_PENDING_EVENTS = 12;
+
+static const char* resetReasonName() {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON: return "power on";
+        case ESP_RST_SW: return "software restart";
+        case ESP_RST_PANIC: return "crash";
+        case ESP_RST_INT_WDT:
+        case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT: return "watchdog";
+        case ESP_RST_BROWNOUT: return "low voltage";
+        case ESP_RST_EXT: return "reset pin";
+        default: return "other";
+    }
 }
 
 // Static members
@@ -207,6 +234,15 @@ void DeviceHub::begin(Print& serial) {
     currentNetworkStatus.lastUpdate = 0;
     currentNetworkStatus.isAPMode = false;
 
+#if defined(DEVICEHUB_ENABLE_HTTP_OTA)
+    esp_ota_img_states_t otaState;
+    if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &otaState) == ESP_OK &&
+        otaState == ESP_OTA_IMG_PENDING_VERIFY) {
+        otaPendingVerify = true;
+        log("OTA: new firmware on trial until the hub is reached");
+    }
+#endif
+
     // Auto-configure networks from build defines
     autoConfigureNetworks();
 
@@ -368,6 +404,9 @@ void DeviceHub::log(const char* format, ...) {
 }
 
 void DeviceHub::loop() {
+    resendPendingEvents();
+    checkOtaRollback();
+
 #if defined(DEVICEHUB_ENABLE_HTTP_OTA)
     // Check for pending OTA update (deferred so CoAP ACK goes out first)
     if (otaUpdatePending) {
@@ -496,6 +535,14 @@ void DeviceHub::setupCoAPResources() {
         }
     }, ".well-known/core");
 
+    // Liveness check (GET /ping) - the hub asks when a heartbeat went missing
+    coap->server([this](CoapPacket& packet, IPAddress ip, int port) {
+        noteHubContact(ip);
+        sendCoAPResponse(ip, port, packet.messageid, "ok",
+                         COAP_CONTENT, COAP_TEXT_PLAIN,
+                         packet.token, packet.tokenlen);
+    }, "ping");
+
     // Device info endpoint (GET /info) - returns full JSON device capabilities
     coap->server([this](CoapPacket& packet, IPAddress ip, int port) {
         if (packet.code == COAP_GET) {
@@ -569,6 +616,17 @@ void DeviceHub::setupCoAPResources() {
     // Default response handler (for ACKs to our requests etc.)
     coap->response([this](CoapPacket& packet, IPAddress ip, int port) {
         log("Received CoAP ACK/Response (Message ID: %d, Type: %d)", packet.messageid, packet.type);
+        // Broadcast events also reach other props, which answer 4.04. Only the
+        // hub answers 2.04, so only that counts as delivered.
+        if (packet.code != COAP_CHANGED) return;
+        for (auto it = pendingEvents.begin(); it != pendingEvents.end(); ++it) {
+            if (it->messageId == packet.messageid) {
+                noteHubContact(ip);
+                log("Event delivered after %d send(s)", it->sends);
+                pendingEvents.erase(it);
+                break;
+            }
+        }
     });
 
     log("CoAP resources configured: /.well-known/core, /info, /action, /v2/actions");
@@ -1028,7 +1086,101 @@ void DeviceHub::sendPeriodicUpdate() {
     unsigned long currentMillis = millis();
     if (currentMillis - lastUpdate >= 15000) {  // Send update every 15 seconds
         lastUpdate = currentMillis;
-        sendDeviceInfo();
+        // The full action/event list is ~1 KB, and big packets are the first to
+        // go on a weak link. Send it at boot and every 5 minutes; the hub also
+        // asks for it (GET /info) whenever the hash in the heartbeat changes.
+        static uint8_t beat = 0;
+        if (beat == 0) sendDeviceInfo();
+        beat = (beat + 1) % 20;
+        sendHeartbeat();
+    }
+}
+
+String DeviceHub::capabilitiesHash() {
+    uint32_t h = 2166136261u;  // FNV-1a
+    auto add = [&h](const String& s) {
+        for (size_t i = 0; i < s.length(); i++) { h ^= (uint8_t)s[i]; h *= 16777619u; }
+        h ^= 0xFF; h *= 16777619u;  // separator
+    };
+    for (const auto& a : actions) {
+        add(a.second.id);
+        add(a.second.name);
+        for (const auto& p : a.second.parameters) {
+            add(p.name); add(p.type); add(p.unit); add(p.defaultString);
+            add(p.label); add(p.description);
+            add(String(p.defaultValue)); add(String(p.min)); add(String(p.max));
+        }
+    }
+    for (const auto& e : events) {
+        add(e.second.id); add(e.second.name); add(e.second.dataSchemaJson);
+    }
+    add(String(firmwareVersion));
+    return String(h, HEX);
+}
+
+void DeviceHub::sendHeartbeat() {
+    if (!coap) return;
+    JsonDocument doc;
+    doc["u"] = deviceUUID;
+    doc["v"] = API_VERSION;
+    doc["h"] = capabilitiesHash();
+    doc["up"] = millis() / 1000;
+    if (WiFi.status() == WL_CONNECTED) doc["rssi"] = WiFi.RSSI();
+    doc["rst"] = resetReasonName();
+    if (otaPendingVerify) doc["pv"] = 1;  // asks the hub to ping us back
+    String out;
+    serializeJson(doc, out);
+    coap->send(getCoapMulticastIP(), COAP_PORT, "hb", COAP_NONCON, COAP_POST, NULL, 0,
+               (uint8_t*)out.c_str(), out.length(), COAP_APPLICATION_JSON);
+}
+
+void DeviceHub::noteHubContact(IPAddress ip) {
+    hubIP = ip;
+    hubKnown = true;
+#if defined(DEVICEHUB_ENABLE_HTTP_OTA)
+    if (otaPendingVerify) {
+        otaPendingVerify = false;
+        esp_ota_mark_app_valid_cancel_rollback();
+        log("OTA: hub reached, keeping the new firmware");
+    }
+#endif
+}
+
+void DeviceHub::checkOtaRollback() {
+#if defined(DEVICEHUB_ENABLE_HTTP_OTA)
+    if (otaPendingVerify && millis() > OTA_VERIFY_TIMEOUT_MS) {
+        log("OTA: hub not reached, going back to the previous firmware");
+        delay(200);
+        esp_ota_mark_app_invalid_rollback_and_reboot();
+        otaPendingVerify = false;  // Only reached if there is nothing to go back to
+    }
+#endif
+}
+
+void DeviceHub::sendPendingEvent(PendingEvent& ev) {
+    // Straight to the hub when we know it. Every third send is a broadcast, in
+    // case the hub's address changed.
+    IPAddress dest = (hubKnown && ev.sends % 3 != 2) ? hubIP : getBroadcastIP();
+    coap->send(dest, COAP_PORT, "message", COAP_CON, COAP_POST, NULL, 0,
+               (uint8_t*)ev.payload.c_str(), ev.payload.length(),
+               COAP_APPLICATION_JSON, ev.messageId);
+    // 300, 600, 1200, 2400, 4800, 4800 ms
+    unsigned long wait = 300UL << (ev.sends < 4 ? ev.sends : 4);
+    ev.sends++;
+    ev.nextSendMs = millis() + wait;
+}
+
+void DeviceHub::resendPendingEvents() {
+    if (!coap) return;
+    for (auto it = pendingEvents.begin(); it != pendingEvents.end(); ) {
+        if ((long)(millis() - it->nextSendMs) < 0) { ++it; continue; }
+        if (it->sends >= EVENT_MAX_SENDS) {
+            log("Event not acknowledged after %d sends, giving up", it->sends);
+            it = pendingEvents.erase(it);
+            continue;
+        }
+        sendPendingEvent(*it);
+        ++it;
     }
 }
 
@@ -1131,6 +1283,8 @@ void DeviceHub::emitEvent(const String& eventId, const JsonObject& payload) {
     } else {
         doc["data"] = JsonObject(); 
     }
+    // Lets the hub ignore repeated copies of the same event
+    doc["eid"] = String(esp_random(), HEX);
     
     String output;
     size_t len = measureJson(doc);
@@ -1144,8 +1298,13 @@ void DeviceHub::emitEvent(const String& eventId, const JsonObject& payload) {
     serializeJson(doc, output);
     
     log("Sending event JSON: %s", output.c_str());
-    // Use NON_CON since events are typically just broadcasts
-    sendCoAPMessage(output, COAP_NONCON); 
+    if (!coap) return;
+    // Repeated from loop() until the hub acknowledges it
+    if (pendingEvents.size() >= MAX_PENDING_EVENTS) {
+        pendingEvents.erase(pendingEvents.begin());
+    }
+    pendingEvents.push_back({output, (uint16_t)esp_random(), 0, 0});
+    sendPendingEvent(pendingEvents.back());
     
     // notifyObservers(eventId, payload, DEVICEHUB_VERSION_2); // Keep observer logic if needed?
 }

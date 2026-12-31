@@ -400,6 +400,28 @@ private:
     void sendUdpMessage(const String& payload);
 
     void sendDeviceInfo();
+    void sendHeartbeat();          // Small "I'm alive" packet; survives weak links
+    String capabilitiesHash();     // Changes when the action/event list changes
+
+    // Events are repeated until the hub acknowledges them
+    struct PendingEvent {
+        String payload;
+        uint16_t messageId;
+        uint8_t sends;
+        unsigned long nextSendMs;
+    };
+    std::vector<PendingEvent> pendingEvents;
+    void sendPendingEvent(PendingEvent& ev);
+    void resendPendingEvents();
+
+    // Hub contact: learned from packets only the hub sends
+    IPAddress hubIP;
+    bool hubKnown = false;
+    void noteHubContact(IPAddress ip);
+
+    // After a wireless update, go back to the old firmware unless the hub is reached
+    bool otaPendingVerify = false;
+    void checkOtaRollback();
     String getWellKnownCore();  // Returns CoRE Link Format for /.well-known/core
 
     void handleEmergencyPacket();
