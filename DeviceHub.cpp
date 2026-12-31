@@ -142,6 +142,15 @@ void DeviceHub::setFirmwareVersion(const char* version) {
     log("Firmware version set to: %s", version);
 }
 
+void DeviceHub::setEthernet(const EthernetConfig& config) {
+#if defined(DEVICEHUB_ENABLE_ETHERNET)
+    ethernetConfig = config;
+    ethernetConfigured = true;
+#else
+    log("setEthernet() ignored: build with -DDEVICEHUB_ENABLE_ETHERNET");
+#endif
+}
+
 void DeviceHub::setBLEBeacon(uint16_t major, uint16_t minor, int8_t txPower) {
     bleBeaconMajor = major;
     bleBeaconMinor = minor;
@@ -233,6 +242,8 @@ void DeviceHub::begin(Print& serial) {
             if (apModeForced) {
                 log("AP mode forced, setting up Access Point...");
                 setupAccessPoint(); // Uses Arduino WiFi API
+            } else if (attemptEthernetConnection()) {
+                setupEthernetMode();
             } else if (attemptWiFiConnection()) { // Uses Arduino WiFi API
                 log("WiFi connection successful, setting up Station mode...");
                 setupStationMode(); // Uses Arduino WiFi API
@@ -320,6 +331,9 @@ void DeviceHub::begin(Print& serial) {
         log("IP: %s - mDNS: http://%s.local", ip.toString().c_str(), mdnsHostname.c_str());
         log("Connect to the '%s' network and access the device at http://%s.local", 
             apSSID.c_str(), mdnsHostname.c_str());
+    } else if (mode == WiFiMode::Ethernet) {
+        log("Mode: Ethernet - IP: %s - mDNS: http://%s.local",
+            getIP().toString().c_str(), mdnsHostname.c_str());
     }
 }
 
@@ -403,8 +417,8 @@ void DeviceHub::loop() {
         handleEmergencyPacket();
 
         // Lazy OTA initialization: start OTA once WiFi is connected
-        if (!otaStarted && !isAPOnlyMode() && !configuredNetworks.empty() && currentWiFiMode == WiFiMode::Station) {
-            log("WiFi connected in dual-core mode, starting OTA helper...");
+        if (shouldStartOta()) {
+            log("Network connected in dual-core mode, starting OTA helper...");
             otaHelper.startOtaOnly(deviceName, "44194419", 3232);
             otaStarted = true;
         }
@@ -414,6 +428,8 @@ void DeviceHub::loop() {
     } else {
         // Single-core mode: traditional full loop
         unsigned long currentTime = millis();
+
+        serviceEthernet();
         
         // Immediate WiFi status check for station mode
         if (!apModeForced && currentWiFiMode == WiFiMode::Station) {
@@ -466,8 +482,8 @@ void DeviceHub::loop() {
         sendPeriodicUpdate(); // This calls sendDeviceInfo
 
         // Lazy OTA initialization: start OTA once WiFi is connected
-        if (!otaStarted && !isAPOnlyMode() && !configuredNetworks.empty() && currentWiFiMode == WiFiMode::Station) {
-            log("WiFi connected, starting OTA helper...");
+        if (shouldStartOta()) {
+            log("Network connected, starting OTA helper...");
             otaHelper.startOtaOnly(deviceName, "44194419", 3232);
             otaStarted = true;
         }
@@ -1164,9 +1180,15 @@ bool DeviceHub::isConnected() const {
             return WiFi.status() == WL_CONNECTED;
         } else if (currentWiFiMode == WiFiMode::AccessPoint) {
             return WiFi.softAPgetStationNum() >= 0;
+        } else if (currentWiFiMode == WiFiMode::Ethernet) {
+            return activeConnectionUp();
         }
         return false;
     }
+}
+
+bool DeviceHub::isEthernet() const {
+    return getWiFiMode() == WiFiMode::Ethernet;
 }
 
 String DeviceHub::getAPSSID() const {
@@ -1178,16 +1200,7 @@ String DeviceHub::getMDNSHostname() const {
 }
 
 IPAddress DeviceHub::getIP() const {
-    if (isDualCore) {
-        return cachedIP;
-    } else {
-        if (currentWiFiMode == WiFiMode::Station) {
-            return WiFi.localIP();
-        } else if (currentWiFiMode == WiFiMode::AccessPoint) {
-            return WiFi.softAPIP();
-        }
-        return IPAddress(0, 0, 0, 0);
-    }
+    return isDualCore ? cachedIP : activeIP();
 }
 
 void DeviceHub::checkConnection() {
@@ -1326,6 +1339,128 @@ void DeviceHub::setupStationMode() {
     initializeUdpSockets();
 }
 
+bool DeviceHub::attemptEthernetConnection() {
+#if defined(DEVICEHUB_ENABLE_ETHERNET)
+    if (!ethernetConfigured) return false;
+
+    if (!ethernet.begin(ethernetConfig, mdnsHostname.c_str())) {
+        log("Ethernet: failed to start: %s", ethernet.lastError());
+        return false;
+    }
+    log("Ethernet: W5500 started (MAC %s), waiting for link...", ethernet.macAddress().c_str());
+
+    unsigned long start = millis();
+    while (!ethernet.linkUp() && millis() - start < DEFAULT_ETHERNET_LINK_WAIT_MS) {
+        delay(20);
+    }
+    if (!ethernet.linkUp()) {
+        log("Ethernet: no cable detected, using WiFi (will switch if one is plugged in)");
+        return false;
+    }
+
+    start = millis();
+    while (!ethernet.hasIP() && millis() - start < DEFAULT_ETHERNET_DHCP_WAIT_MS) {
+        delay(20);
+    }
+    if (!ethernet.hasIP()) {
+        log("Ethernet: link is up but DHCP gave no address, using WiFi for now");
+        return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+void DeviceHub::setupEthernetMode() {
+    // One interface at a time: lwIP prefers WiFi for outgoing multicast when both
+    // are up, and the hub would see the device at two addresses.
+    WiFi.mode(WIFI_OFF);
+    connectedSSID = "";
+    currentEnvironment = WiFiEnvironment::Unknown;
+
+    ethernetDownSince = 0;
+    safeUpdateWiFiMode(WiFiMode::Ethernet);
+    log("Ethernet: connected - IP: %s", activeIP().toString().c_str());
+    initializeUdpSockets();
+}
+
+void DeviceHub::serviceEthernet() {
+#if defined(DEVICEHUB_ENABLE_ETHERNET)
+    if (!ethernet.started() || apModeForced) return;
+
+    if (ethernet.hasIP()) {
+        ethernetDownSince = 0;
+        if (currentWiFiMode != WiFiMode::Ethernet) {
+            setupEthernetMode();
+            // The responder follows interface changes by itself. Restarting it
+            // would drop the service ArduinoOTA registered.
+            if (mdnsRunning) {
+                MDNS.addServiceTxt("http", "tcp", "mode", "eth");
+            } else {
+                setupMDNS();
+            }
+        }
+        return;
+    }
+
+    if (currentWiFiMode != WiFiMode::Ethernet) return;
+
+    if (ethernetDownSince == 0) {
+        log("Ethernet: connection lost");
+        ethernetDownSince = std::max(1UL, millis());  // 0 means "not down"
+        return;
+    }
+    if (millis() - ethernetDownSince < DEFAULT_ETHERNET_LOSS_GRACE_MS) return;
+
+    log("Ethernet: still down, falling back to WiFi");
+    ethernetDownSince = 0;
+    safeUpdateWiFiMode(WiFiMode::Offline);  // checkAndReconnect() keeps retrying from here
+    if (attemptWiFiConnection()) {
+        setupStationMode();
+        if (mdnsRunning) {
+            MDNS.addServiceTxt("http", "tcp", "mode", "sta");
+        } else {
+            setupMDNS();
+        }
+    } else if (enableAPFallback) {
+        setupAccessPoint();
+        setupMDNS();
+    }
+#endif
+}
+
+IPAddress DeviceHub::activeIP() const {
+    switch (currentWiFiMode) {
+        case WiFiMode::Station:     return WiFi.localIP();
+        case WiFiMode::AccessPoint: return WiFi.softAPIP();
+#if defined(DEVICEHUB_ENABLE_ETHERNET)
+        case WiFiMode::Ethernet:    return ethernet.localIP();
+#endif
+        default:                    return IPAddress(0, 0, 0, 0);
+    }
+}
+
+bool DeviceHub::activeConnectionUp() const {
+    switch (currentWiFiMode) {
+        case WiFiMode::Station:  return WiFi.status() == WL_CONNECTED;
+#if defined(DEVICEHUB_ENABLE_ETHERNET)
+        case WiFiMode::Ethernet: return ethernet.hasIP();
+        case WiFiMode::Offline:  if (ethernetConfigured) return false; break;
+#endif
+        default: break;
+    }
+    // Dual-core WiFi-only devices have always reported "connected" while offline;
+    // left alone so existing props don't change behaviour.
+    return true;
+}
+
+bool DeviceHub::shouldStartOta() const {
+    if (otaStarted || isAPOnlyMode()) return false;
+    if (currentWiFiMode == WiFiMode::Ethernet) return true;
+    return !configuredNetworks.empty() && currentWiFiMode == WiFiMode::Station;
+}
+
 void DeviceHub::initializeUdpSockets() {
     // Initialize emergency UDP socket (port 8890)
     // This must be called AFTER WiFi.begin() initializes the TCP/IP stack
@@ -1364,7 +1499,9 @@ void DeviceHub::setupMDNS() {
         // Add TXT records with device info
         MDNS.addServiceTxt("http", "tcp", "device", deviceType);
         MDNS.addServiceTxt("http", "tcp", "name", deviceName);
-        MDNS.addServiceTxt("http", "tcp", "mode", (currentWiFiMode == WiFiMode::Station) ? "sta" : "ap");
+        MDNS.addServiceTxt("http", "tcp", "mode",
+                           (currentWiFiMode == WiFiMode::Station) ? "sta" :
+                           (currentWiFiMode == WiFiMode::Ethernet) ? "eth" : "ap");
         MDNS.addServiceTxt("http", "tcp", "version", DEVICEHUB_VERSION_2);
         
         log("mDNS services and TXT records added");
@@ -1449,7 +1586,8 @@ void DeviceHub::checkAndReconnect() {
     bool wifiExpected = !apModeForced && !configuredNetworks.empty() &&
                         currentWiFiMode != WiFiMode::AccessPoint;
     bool wifiUp = (currentWiFiMode == WiFiMode::Station) && (WiFi.status() == WL_CONNECTED);
-    if (!wifiExpected || wifiUp) {
+    bool ethernetUp = (currentWiFiMode == WiFiMode::Ethernet) && activeConnectionUp();
+    if (!wifiExpected || wifiUp || ethernetUp) {
         lastWiFiOkMs = millis();
     } else if (noWiFiRebootTimeoutMs > 0 && lastWiFiOkMs > 0 &&
                millis() - lastWiFiOkMs > noWiFiRebootTimeoutMs) {
@@ -1741,6 +1879,8 @@ void DeviceHub::handleNetworkOperations() {
     if (apModeForced) {
         log("Network Task: AP mode forced, setting up Access Point...");
         setupAccessPoint();
+    } else if (attemptEthernetConnection()) {
+        setupEthernetMode();
     } else if (attemptWiFiConnection()) {
         log("Network Task: WiFi connection successful, setting up Station mode...");
         setupStationMode();
@@ -1763,9 +1903,9 @@ void DeviceHub::handleNetworkOperations() {
     NetworkStatus status;
     memset(&status, 0, sizeof(status));  // Zero-initialize all fields including char arrays
     status.wifiMode = currentWiFiMode;
-    status.connected = (currentWiFiMode == WiFiMode::Station) ? (WiFi.status() == WL_CONNECTED) : true;
+    status.connected = activeConnectionUp();
     status.signalStrength = currentSignalStrength;
-    status.currentIP = getIP();
+    status.currentIP = activeIP();
     status.lastUpdate = millis();
     status.isAPMode = (currentWiFiMode == WiFiMode::AccessPoint);
     
@@ -1792,12 +1932,15 @@ void DeviceHub::handleNetworkOperations() {
             // Handle other commands
             switch (command.type) {
                 case NetworkCommand::WIFI_RECONNECT:
+                    if (currentWiFiMode == WiFiMode::Ethernet) break;
                     totalReconnectionAttempts++;
                     if (attemptWiFiConnection()) {
                         successfulReconnections++;
                     }
                     break;
                 case NetworkCommand::FORCE_AP_MODE:
+                    // Otherwise serviceEthernet() would switch straight back to the cable
+                    if (ethernetConfigured) apModeForced = true;
                     setupAccessPoint();
                     setupMDNS();
                     break;
@@ -1809,6 +1952,8 @@ void DeviceHub::handleNetworkOperations() {
             }
         }
         
+        serviceEthernet();
+
         // Periodic WiFi monitoring
         if (currentTime - lastConnectionCheck > connectionCheckIntervalMs) {
             lastConnectionCheck = currentTime;
@@ -1830,9 +1975,9 @@ void DeviceHub::handleNetworkOperations() {
         
         // Update status for main core
         status.wifiMode = currentWiFiMode;
-        status.connected = (currentWiFiMode == WiFiMode::Station) ? (WiFi.status() == WL_CONNECTED) : true;
+        status.connected = activeConnectionUp();
         status.signalStrength = currentSignalStrength;
-        status.currentIP = getIP();
+        status.currentIP = activeIP();
         status.lastUpdate = currentTime;
         status.isAPMode = (currentWiFiMode == WiFiMode::AccessPoint);
         

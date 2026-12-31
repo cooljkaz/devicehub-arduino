@@ -10,6 +10,7 @@
 #include <map>
 #include <vector>
 #include "OtaHelper.h"
+#include "DeviceHubEthernet.h"
 #include <coap-simple.h>
 #include <functional>
 
@@ -40,6 +41,9 @@ static const uint16_t EMERGENCY_PORT = 8890;
 #define DEFAULT_MIN_SIGNAL_STRENGTH -80  // dBm - below this will trigger reconnection attempt
 #define DEFAULT_OFFLINE_RETRY_INTERVAL_MS 60000   // How often Offline mode retries WiFi
 #define DEFAULT_NO_WIFI_REBOOT_TIMEOUT_MS 600000  // Hard-reset after this long without WiFi (0 = never)
+#define DEFAULT_ETHERNET_LINK_WAIT_MS 4000    // At boot, how long to wait for a cable before trying WiFi
+#define DEFAULT_ETHERNET_DHCP_WAIT_MS 10000   // At boot, how long to wait for DHCP once the link is up
+#define DEFAULT_ETHERNET_LOSS_GRACE_MS 5000   // Ride out cable/switch blips this long before using WiFi
 #define DEFAULT_AP_OPEN_NETWORK false    // Default to password-protected AP
 #define AP_IP_ADDRESS "192.168.4.1"
 #define AP_GATEWAY "192.168.4.1"
@@ -80,7 +84,8 @@ enum class DeviceState {
 enum class WiFiMode {
     Station,      // Connected to WiFi network
     AccessPoint,  // Running as Access Point
-    Offline       // No connection
+    Offline,      // No connection
+    Ethernet      // Connected by cable (WiFi radio off)
 };
 
 // Environment types for multi-WiFi support
@@ -192,6 +197,7 @@ public:
     void setProductionCheckInterval(unsigned long intervalMs);  // Default: 300000ms (5 min)
     void setBLEBeacon(uint16_t major, uint16_t minor, int8_t txPower = -59);  // Configure iBeacon (call before begin())
     void setFirmwareVersion(const char* version);   // Set firmware version string (call before begin())
+    void setEthernet(const EthernetConfig& config); // Prefer a W5500 over WiFi (call before begin(); needs DEVICEHUB_ENABLE_ETHERNET)
     void begin();
     void begin(Print& serial);
     void loop();
@@ -258,7 +264,8 @@ public:
 
     // New AP fallback methods
     bool isAPMode() const;                    // Returns true if in AP mode
-    bool isConnected() const;                 // Returns true if WiFi connected
+    bool isConnected() const;                 // Returns true if WiFi or Ethernet connected
+    bool isEthernet() const;                  // Returns true if the active connection is Ethernet
     String getAPSSID() const;                 // Get generated AP network name
     String getMDNSHostname() const;           // Get mDNS hostname (.local)
     IPAddress getIP() const;                  // Get device IP (WiFi or AP)
@@ -420,6 +427,20 @@ private:
     String generateAPSSID() const;
     String generateMDNSHostname() const;
     
+    // Ethernet (all no-ops unless setEthernet() was called)
+    bool attemptEthernetConnection();   // Start the driver and wait for an address
+    void setupEthernetMode();           // Make Ethernet the active connection
+    void serviceEthernet();             // Follow cable changes; call often
+    IPAddress activeIP() const;         // Live address of the active interface
+    bool activeConnectionUp() const;    // Live state of the active interface
+    bool shouldStartOta() const;
+    bool ethernetConfigured = false;
+    EthernetConfig ethernetConfig;
+    unsigned long ethernetDownSince = 0;
+#if defined(DEVICEHUB_ENABLE_ETHERNET)
+    DeviceHubEthernet ethernet;
+#endif
+
     // Enhanced WiFi monitoring methods
     void monitorSignalStrength();
     String getSignalQualityDescription(int rssi) const;
